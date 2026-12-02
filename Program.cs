@@ -1,60 +1,55 @@
 using System.Collections.Concurrent;
+using System.Text.Json.Serialization;
+using FleetMaintenance;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 var app = builder.Build();
-
-var incidents = new ConcurrentDictionary<Guid, Incident>();
-var units = new ConcurrentDictionary<string, Unit>(StringComparer.OrdinalIgnoreCase);
-units["UNIT-101"] = new Unit("UNIT-101", "Available");
-units["UNIT-102"] = new Unit("UNIT-102", "Available");
+var orders = new ConcurrentDictionary<Guid, WorkOrder>();
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
-app.MapGet("/api/units", () => Results.Ok(units.Values.OrderBy(x => x.Id)));
-app.MapGet("/api/incidents", () => Results.Ok(incidents.Values.OrderByDescending(x => x.CreatedAt)));
+app.MapGet("/api/work-orders", () => Results.Ok(orders.Values.Select(Snapshot)
+    .OrderByDescending(x => x.CreatedAt)));
+app.MapGet("/api/work-orders/{id:guid}", (Guid id) =>
+    orders.TryGetValue(id, out var order) ? Results.Ok(Snapshot(order)) : Results.NotFound());
 
-app.MapPost("/api/incidents", (CreateIncident request) =>
+app.MapPost("/api/work-orders", (CreateWorkOrder request) =>
 {
-    if (string.IsNullOrWhiteSpace(request.Area) || string.IsNullOrWhiteSpace(request.Category))
-        return Results.BadRequest(new { error = "Area and category are required." });
-
-    var priority = request.Priority.Trim().ToLowerInvariant();
-    if (priority is not ("low" or "medium" or "high"))
-        return Results.BadRequest(new { error = "Priority must be low, medium, or high." });
-
-    var incident = new Incident(Guid.NewGuid(), request.Area.Trim(), request.Category.Trim(),
-        priority, "Open", null, DateTimeOffset.UtcNow);
-    incidents[incident.Id] = incident;
-    return Results.Created($"/api/incidents/{incident.Id}", incident);
+    try
+    {
+        var order = WorkOrder.Create(request.VehicleId, request.Issue, request.WorkshopType);
+        orders[order.Id] = order;
+        return Results.Created($"/api/work-orders/{order.Id}", Snapshot(order));
+    }
+    catch (WorkflowException error) { return Results.BadRequest(new { error = error.Message }); }
 });
 
-app.MapPost("/api/incidents/{id:guid}/assign", (Guid id, AssignUnit request) =>
+app.MapPost("/api/work-orders/{id:guid}/actions", (Guid id, WorkOrderAction request) =>
 {
-    if (!incidents.TryGetValue(id, out var incident))
-        return Results.NotFound();
-    if (!units.TryGetValue(request.UnitId ?? "", out var unit))
-        return Results.BadRequest(new { error = "Unknown unit." });
-    if (incident.Status != "Open" || unit.Status != "Available")
-        return Results.Conflict(new { error = "Incident or unit is unavailable." });
-
-    var updated = incident with { Status = "Assigned", UnitId = unit.Id };
-    incidents[id] = updated;
-    units[unit.Id] = unit with { Status = "Assigned" };
-    return Results.Ok(updated);
+    if (!orders.TryGetValue(id, out var order)) return Results.NotFound();
+    try
+    {
+        lock (order)
+        {
+            order.Apply(request);
+            return Results.Ok(order.Snapshot());
+        }
+    }
+    catch (WorkflowException error) { return Results.Conflict(new { error = error.Message }); }
 });
 
 app.MapGet("/api/dashboard", () => Results.Ok(new
 {
-    total = incidents.Count,
-    open = incidents.Values.Count(x => x.Status == "Open"),
-    assigned = incidents.Values.Count(x => x.Status == "Assigned"),
-    availableUnits = units.Values.Count(x => x.Status == "Available"),
-    byPriority = incidents.Values.GroupBy(x => x.Priority).ToDictionary(x => x.Key, x => x.Count())
+    total = orders.Count,
+    byStatus = orders.Values.GroupBy(x => x.Status).ToDictionary(x => x.Key.ToString(), x => x.Count()),
+    onHold = orders.Values.Count(x => x.Status == WorkStatus.OnHold),
+    awaitingFleetReview = orders.Values.Count(x => x.Status == WorkStatus.ReadyForReview)
 }));
 
 app.Run();
 
-record CreateIncident(string Area, string Category, string Priority);
-record AssignUnit(string? UnitId);
-record Incident(Guid Id, string Area, string Category, string Priority, string Status,
-    string? UnitId, DateTimeOffset CreatedAt);
-record Unit(string Id, string Status);
+static WorkOrderSnapshot Snapshot(WorkOrder order)
+{
+    lock (order) return order.Snapshot();
+}
